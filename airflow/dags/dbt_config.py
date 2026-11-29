@@ -41,3 +41,5 @@ OPERATOR_ARGS = {
     "emit_datasets": False,   # we publish our own assets above
     "queue": "dbt",           # run dbt on the A10 "dbt" worker queue (2 vCPU, 4 GiB)
 }
+
+ML_STATS_READY = Asset("bigquery://ba882-team03-kalshi/mart/ml_stats_ready")
