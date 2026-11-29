@@ -30,7 +30,7 @@ Our pipeline integrates several NFL data sources:
 | Google News | Headlines from four topic-based searches: NFL news, injuries, fantasy football, and roster changes | Daily |
 | Yahoo Sports | NFL news headlines and publication times | Daily |
 | Sleeper API | Player profiles, positions, teams, and injury status | Tuesday and Saturday |
-| nflverse | Weekly player statistics and NFL schedules | Weekly Tuesday (Airflow integration planned) |
+| nflverse | Weekly player statistics and NFL schedules | Weekly Tuesday via Airflow |
 
 The ingestion process uses Python-based Google Cloud Functions to extract data and store raw records as newline-delimited JSON (NDJSON) in Google Cloud Storage.
 
@@ -43,10 +43,10 @@ Google News ingestion was updated from 32 team-specific searches to four broader
 | Cloud Platform | Google Cloud Platform (GCP) |
 | Data Ingestion | Python, Google Cloud Functions |
 | Raw Data Storage | Google Cloud Storage (GCS) |
-| Scheduling | Google Cloud Scheduler (interim) |
-| Pipeline Orchestration | Apache Airflow / Astronomer (in progress) |
+| Scheduling | Apache Airflow schedules |
+| Pipeline Orchestration | Apache Airflow / Astronomer |
 | Data Warehouse | Google BigQuery |
-| Data Transformation | BigQuery SQL |
+| Data Transformation | dbt (Astronomer Cosmos) and BigQuery SQL |
 | Data Visualization | Looker Studio |
 | Version Control | GitHub |
 | Project Management | GitHub Projects |
@@ -82,11 +82,19 @@ flowchart TD
     E --> F
     F --> G
     G --> H
+    K["Airflow ingestion DAGs"] --> D
+    K --> F
+    L["Cosmos nfl_dbt_build"] --> G
+    F -. raw assets .-> L
     H --> I
-
-    J["Cloud Scheduler (interim)"] --> D
-    K["Apache Airflow (in progress)"] -.-> D
-    K -.-> F
+    L --> M["ML feature and inference models"]
+    L -. weekly stats ready .-> N["Airflow ML training → Cloud Run Job"]
+    M --> N
+    N --> O["BigQuery registry + GCS model artifacts"]
+    M --> P["Cloud Run API + batch scoring"]
+    O --> P
+    P --> Q["BigQuery predictions and monitoring"]
+    Q --> I
 ```
 
 ### Data Ingestion
@@ -256,12 +264,8 @@ Our workflow includes:
 - [Entity Relationship Diagram](docs/erd.png)
 - [Looker Studio Dashboard](https://datastudio.google.com/u/0/reporting/70217ab0-fbb8-4f78-ae76-9bb69a1001a3/page/hKqBG/edit)
 
-## Looking Ahead
+## Phase 2 Machine Learning
 
-In future phases, we plan to incorporate machine learning and natural language processing (NLP) into the pipeline.
+Phase 2 adds player-game PPR features, temporal model comparison, a weekly training workflow, and Cloud Run serving configuration. The research question is whether pregame news improves weekly predictions on player-games with observed news coverage. See the [Phase 2 runbook](docs/phase2-mlops.md) for setup, evaluation, and data limitations.
 
-Using historical player statistics and pregame news signals, we aim to predict weekly fantasy football performance and evaluate whether news-related features improve predictive accuracy.
-
-We also plan to use NLP and generative AI to classify headlines into categories such as injuries, trades, and roster changes.
-
-These enhancements will help transform the existing data infrastructure into a more comprehensive NFL fantasy analytics platform.
+Headline classification for injuries, trades, and roster changes remains future work.

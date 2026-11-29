@@ -3,4 +3,8 @@
 service-account*.json
 .env
 __pycache__/
-.venv/
+.venv*/
+artifacts/
+*.joblib
+.pytest_cache/
+airflow/include/dbt/.user.yml
