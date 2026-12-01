@@ -3,14 +3,14 @@ from datetime import datetime, timezone
 from typing import Annotated, Literal, Optional
 
 from fastapi import FastAPI, HTTPException
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, computed_field, model_validator
 
 from ml.batch import artifact, predictions, upcoming
 from ml.config import FEATURE_VERSION
-from ml.warehouse import active_deployment, client
+from ml.warehouse import active_deployment, client, ops, query
 
 LOGGER = logging.getLogger(__name__)
-app = FastAPI(title="NFL Fantasy PPR Predictions", version="1.0")
+app = FastAPI(title="NFL Fantasy PPR Predictions", version="1.1")
 Identifier = Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9_-]{1,64}$")]
 
 
@@ -38,10 +38,20 @@ class GamePrediction(PlayerGame):
     week: int
     predicted_ppr: float
     prediction_cutoff: datetime
+    prediction_timestamp: datetime
+    as_of_timestamp: datetime
+    kickoff_ts_utc: datetime
+    prediction_horizon: Literal["7d", "24h", "1h"]
+    source: Literal["live", "stored_snapshot", "historical_replay"] = "live"
     model_version: str
     feature_group: Literal["stats", "news"]
     news_coverage: Literal["full", "partial", "none"]
     position: Optional[str]
+
+    @computed_field
+    @property
+    def preliminary(self) -> bool:
+        return self.prediction_horizon != "1h"
 
 
 @app.get("/health")
@@ -72,7 +82,7 @@ def predict(request: PredictRequest):
         if frame.empty or len(frame) != len(requested):
             available = set(zip(frame.player_id, frame.game_id)) if not frame.empty else set()
             raise HTTPException(404, {
-                "message": "Player-game is unavailable in the one-hour prediction window",
+                "message": "Player-game is unavailable in the seven-day pregame window",
                 "player_games": [
                     item for item in requested if (item["player_id"], item["game_id"]) not in available
                 ],
@@ -87,3 +97,43 @@ def predict(request: PredictRequest):
     except Exception as error:
         LOGGER.exception("Prediction dependencies unavailable")
         raise HTTPException(503, "Prediction dependencies unavailable") from error
+
+
+def saved_predictions(player_id=None, game_id=None, *, past_only=False):
+    try:
+        bq = client()
+        where = "where player_id = @player_id and game_id = @game_id"
+        params = {"player_id": player_id, "game_id": game_id}
+        if player_id is None:
+            where = "where kickoff_ts_utc <= current_timestamp()" if past_only else ""
+            params = {}
+        return [dict(row) for row in query(bq, f"""
+            select * except (actual_ppr, prediction_error, missing_features)
+            from {ops('prediction_history')}
+            {where}
+            order by prediction_timestamp desc, game_id, player_id
+            limit {3 if player_id is not None else 20}
+        """, **params)]
+    except Exception as error:
+        LOGGER.exception("Prediction history unavailable")
+        raise HTTPException(503, "Prediction history unavailable") from error
+
+
+@app.get("/predictions/{game_id}/{player_id}", response_model=list[GamePrediction])
+def history(game_id: Identifier, player_id: Identifier):
+    rows = saved_predictions(player_id, game_id)
+    if not rows:
+        raise HTTPException(404, "No stored predictions for this player-game")
+    return [{**row, "source": "stored_snapshot"} for row in rows]
+
+
+@app.get("/demo", response_model=list[GamePrediction])
+def demo():
+    """Replay original forecasts, preferring games that have started without scoring with today's model or data."""
+    rows = saved_predictions(past_only=True)
+    if rows:
+        return [{**row, "source": "historical_replay"} for row in rows]
+    rows = saved_predictions()
+    if not rows:
+        raise HTTPException(404, "No stored prediction snapshots are available for demo yet")
+    return [{**row, "source": "stored_snapshot"} for row in rows]

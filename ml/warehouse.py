@@ -74,17 +74,54 @@ def bootstrap(bq):
         position string, prediction_timestamp timestamp not null, prediction_cutoff timestamp not null,
         predicted_ppr float64 not null, model_version string not null, news_coverage string not null,
         feature_group string not null,
-        missing_features array<string>, actual_ppr float64, prediction_error float64
+        missing_features array<string>, actual_ppr float64, prediction_error float64,
+        prediction_horizon string, as_of_timestamp timestamp, kickoff_ts_utc timestamp
     ) partition by date(prediction_timestamp) cluster by season, week, game_id;
+    alter table {ops('player_week_predictions')} add column if not exists prediction_horizon string;
+    alter table {ops('player_week_predictions')} add column if not exists as_of_timestamp timestamp;
+    alter table {ops('player_week_predictions')} add column if not exists kickoff_ts_utc timestamp;
+    create table if not exists {ops('prediction_batch_runs')} (
+        game_id string not null, prediction_horizon string not null,
+        as_of_timestamp timestamp not null, completed_at timestamp not null,
+        prediction_count int64 not null
+    ) cluster by game_id;
+    -- Legacy rows were generated in the final window. Preserve the existing row bytes.
+    merge {ops('prediction_batch_runs')} t
+    using (
+        select game_id, '1h' as prediction_horizon, min(prediction_cutoff) as as_of_timestamp,
+            min(prediction_timestamp) as completed_at, count(*) as prediction_count
+        from {ops('player_week_predictions')}
+        where prediction_horizon is null
+        group by game_id
+    ) s on t.game_id = s.game_id and t.prediction_horizon = s.prediction_horizon
+    when not matched then insert (game_id, prediction_horizon, as_of_timestamp, completed_at, prediction_count)
+    values (s.game_id, s.prediction_horizon, s.as_of_timestamp, s.completed_at, s.prediction_count);
+    create or replace view {ops('due_prediction_horizons')} as
+    select w.*
+    from {mart('ml_game_prediction_windows')} w
+    where not exists (
+        select 1 from {ops('prediction_batch_runs')} b
+        where b.game_id = w.game_id and b.prediction_horizon = w.prediction_horizon
+    ) and exists (
+        select 1 from {ops('active_deployments')} a
+        join {ops('model_versions')} v using (model_version)
+        where a.model_name = 'weekly-ppr'
+    );
+    create or replace view {ops('prediction_history')} as
+    select p.* except (prediction_horizon, as_of_timestamp, kickoff_ts_utc),
+        coalesce(p.prediction_horizon, '1h') as prediction_horizon,
+        coalesce(p.as_of_timestamp, p.prediction_cutoff) as as_of_timestamp,
+        coalesce(p.kickoff_ts_utc, timestamp_add(p.prediction_cutoff, interval 1 hour)) as kickoff_ts_utc
+    from {ops('player_week_predictions')} p;
     create or replace view {ops('prediction_outcomes')} as
     select p.* except (actual_ppr, prediction_error),
         coalesce(o.fantasy_points_ppr, p.actual_ppr) as actual_ppr,
         p.predicted_ppr - coalesce(o.fantasy_points_ppr, p.actual_ppr) as prediction_error
-    from {ops('player_week_predictions')} p
+    from {ops('prediction_history')} p
     left join {mart('ml_observed_player_games')} o
         on p.player_id = o.player_id and p.game_id = o.game_id and o.label_available_at <= current_timestamp();
     create or replace view {ops('weekly_prediction_monitoring')} as
-    select p.season, p.week, p.model_version, p.position,
+    select p.season, p.week, p.model_version, p.prediction_horizon, p.position,
         count(*) as predictions, count(p.actual_ppr) as scored_predictions,
         avg(abs(p.prediction_error)) as mae, sqrt(avg(pow(p.prediction_error, 2))) as rmse,
         safe_divide(countif(p.news_coverage = 'full'), count(*)) as full_news_coverage_rate,
@@ -92,19 +129,19 @@ def bootstrap(bq):
         max(v.created_at) as last_trained_at
     from {ops('prediction_outcomes')} p
     join {ops('model_versions')} v using (model_version)
-    group by grouping sets ((p.season, p.week, p.model_version, p.position),
-                            (p.season, p.week, p.model_version));
+    group by grouping sets ((p.season, p.week, p.model_version, p.prediction_horizon, p.position),
+                            (p.season, p.week, p.model_version, p.prediction_horizon));
     create or replace view {ops('weekly_feature_missingness')} as
     with totals as (
-        select season, week, model_version, count(*) as predictions
-        from {ops('player_week_predictions')} group by 1, 2, 3
+        select season, week, model_version, prediction_horizon, count(*) as predictions
+        from {ops('prediction_outcomes')} group by 1, 2, 3, 4
     ), missing as (
-        select p.season, p.week, p.model_version, feature, count(*) as missing_predictions
-        from {ops('player_week_predictions')} p, unnest(p.missing_features) feature
-        group by 1, 2, 3, 4
+        select p.season, p.week, p.model_version, p.prediction_horizon, feature, count(*) as missing_predictions
+        from {ops('prediction_outcomes')} p, unnest(p.missing_features) feature
+        group by 1, 2, 3, 4, 5
     )
     select m.*, t.predictions, safe_divide(m.missing_predictions, t.predictions) as missing_rate
-    from missing m join totals t using (season, week, model_version);
+    from missing m join totals t using (season, week, model_version, prediction_horizon);
     create or replace view {ops('model_comparison')} as
     select r.run_id, r.latest_week, r.finished_at, r.decision,
         json_value(m, '$.cohort') as cohort,
