@@ -121,7 +121,9 @@ def test_api_serves_schema_and_returns_404_for_unknown_game(monkeypatch):
     monkeypatch.setattr(api, "upcoming", lambda _, keys: frame if keys == [item] else frame.iloc[0:0])
     monkeypatch.setattr(api, "predictions", lambda *_: [{
         **item, "season": 2026, "week": 9, "position": "RB", "predicted_ppr": 10.5,
-        "prediction_cutoff": now.isoformat(), "feature_group": "stats", "news_coverage": "partial",
+        "prediction_cutoff": now.isoformat(), "as_of_timestamp": now.isoformat(),
+        "prediction_timestamp": now.isoformat(), "kickoff_ts_utc": (now + pd.Timedelta(minutes=30)).isoformat(),
+        "prediction_horizon": "1h", "feature_group": "stats", "news_coverage": "partial",
         "model_version": "test-v1", "missing_features": [],
     }])
     http = TestClient(api.app)

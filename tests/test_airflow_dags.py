@@ -18,7 +18,7 @@ def test_dags_parse_and_only_stats_events_publish(monkeypatch):
     dbt = bag.dags["nfl_dbt_build"]
 
     assert training.max_active_runs == batch.max_active_runs == 1
-    assert batch.get_task("predict_games").upstream_task_ids == {"game_window_open"}
+    assert batch.get_task("predict_games").upstream_task_ids == {"predictions_due"}
     ready = dbt.get_task("publish_ml_stats_ready")
     assert any("ml_player_week_features" in task.task_id for task in dbt.tasks)
     assert ready.upstream_task_ids
