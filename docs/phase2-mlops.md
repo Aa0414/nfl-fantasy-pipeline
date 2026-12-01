@@ -1,6 +1,6 @@
 # Phase 2 NFL fantasy predictions
 
-The target is `fantasy_points_ppr` for a QB, RB, WR or TE in a scheduled regular-season game. The cutoff is one hour before scheduled kickoff. The API and batch scorer serve predictions between that cutoff and kickoff.
+The target is `fantasy_points_ppr` for a QB, RB, WR or TE in a scheduled regular-season game. Training and model comparison use the cutoff one hour before kickoff. Live forecasts are available from seven days before kickoff until the game starts.
 
 ```mermaid
 flowchart LR
@@ -31,7 +31,17 @@ flowchart LR
 | `news_coverage`, `covered_source_days` | Presence of a retained raw ingestion on each of the seven complete UTC calendar days before the cutoff day for ESPN, Google and Yahoo. Full means 21 source-days and a usable player name. Zero source-days means none. Other cases mean partial. |
 | `headline_count`, `espn_tag_count`, `mean_match_confidence` | Distinct headlines published within those seven UTC days and ingested by cutoff. An ESPN tag or whole normalized name in the title links the headline to the last observed player name. Within-game ambiguous names are suppressed. Matches score 1.0 for a tag and 0.7 for a title; these are rules, with no calibrated interpretation. |
 
-Both paths read `ml_player_game_inputs`. Complete coverage permits zero headline counts; partial or absent coverage leaves the news features null. The ingestion and publication maxima and the latest prior-stat availability timestamp are carried through for dbt assertions. The Python allowlist includes only the feature columns defined above and uses coverage for routing. The reporting mart, current-game stats, current roster and injury snapshots, lines, final scores and `points_vs_baseline` are outside the model feature allowlist.
+The benchmark and live models share candidate and news feature SQL. Complete coverage permits zero headline counts. Partial or absent coverage leaves news features null and routes to the stats-only model. The ingestion and publication maxima and the latest prior-stat availability timestamp are carried through for dbt assertions. The Python allowlist includes only the feature columns defined above and uses coverage for routing. The reporting mart, current-game stats, current roster and injury snapshots, lines, final scores and `points_vs_baseline` are outside the model feature allowlist.
+
+### Forecast horizons
+
+| `prediction_horizon` | Live window | Interpretation |
+| --- | --- | --- |
+| `7d` | From 168 hours before kickoff until the 24-hour window | Preliminary initial forecast |
+| `24h` | From 24 hours before kickoff until the one-hour window | Preliminary update |
+| `1h` | From one hour before kickoff until kickoff | Final forecast |
+
+The live BigQuery statement supplies `as_of_timestamp` using its own clock. The stats, schedule and news reads share that statement snapshot. Statistics also have to pass the existing prior-week and availability checks. Headlines must have been published in the prior seven complete UTC days and ingested by the as-of time. ESPN tags must come from the admitted article version. The live `prediction_timestamp` and `prediction_cutoff` equal the as-of time. A batch can run shortly after the nominal milestone. The exact one-hour training benchmark still comes from `ml_player_week_features`. Compare early forecasts in their own horizon and report them as preliminary.
 
 ### Known source limits
 
@@ -72,7 +82,7 @@ OPENBLAS_NUM_THREADS=2 OMP_NUM_THREADS=2 python -m ml.train \
   --input artifacts/features.csv --output artifacts/local
 ```
 
-The Airflow integration test loads all DAGs through Airflow's `DagBag` and calls the publish task with news and stats events. Run it in an Airflow 3.3 and Cosmos environment with `airflow/requirements.txt`. Set `AIRFLOW_HOME/include/dbt/profiles.yml` and `AIRFLOW_HOME/dbt_venv/bin/dbt` as in the Astro image. You can also run `astro dev run dags list-import-errors` from `airflow/`. The live dbt build runs fixture and data tests for prior-game calculations, key and label integrity, cutoff timestamps, ranges and news coverage.
+The Airflow integration test loads all DAGs through Airflow's `DagBag` and calls the publish task with news and stats events. Run it in an Airflow 3.3 and Cosmos environment with `airflow/requirements.txt`. Set `AIRFLOW_HOME/include/dbt/profiles.yml` and `AIRFLOW_HOME/dbt_venv/bin/dbt` as in the Astro image. You can also run `astro dev run dags list-import-errors` from `airflow/`. The live dbt build runs fixture and data tests for prior-game calculations, horizon boundaries, key and label integrity, cutoff timestamps, ranges and news coverage. With BigQuery ADC and an authorized test project, run `NFL_TEST_BQ_PROJECT=YOUR_TEST_PROJECT python -m pytest -q tests/test_prediction_bigquery.py`. Install Jinja2 in that test environment. The integration checks use only synthetic inputs and session-temporary tables.
 
 ### How to read the comparison
 
@@ -84,14 +94,14 @@ The Airflow integration test loads all DAGs through Airflow's `DagBag` and calls
 
 ## Deploy to Cloud Run and Astronomer
 
-The following commands assume authorization in `ba882-team03-kalshi`, an existing Astro deployment, and configured runtime identities. Use a dedicated private artifact bucket in `us-central1` or grant IAM scoped to the `mlops/` prefix of the existing bucket. The model artifact contains a joblib-serialized Python pipeline. Limit artifact writes and active deployment updates to the training identity.
+Run these commands from the reviewed upgrade commit. They assume authorization in `ba882-team03-kalshi`, an existing Astro deployment, and configured runtime identities. Build the updated dbt models before running the warehouse bootstrap. Use a dedicated private artifact bucket in `us-central1` or grant IAM scoped to the `mlops/` prefix of the existing bucket. The model artifact contains a joblib-serialized Python pipeline. Limit artifact writes and active deployment updates to the training identity.
 
 | Execution identity | Required access |
 | --- | --- |
 | Deployment operator | Enable APIs, build/publish to Artifact Registry, deploy Cloud Run, act as the runtime identities, bootstrap BigQuery and deploy Astro. |
 | Training service account | BigQuery Job User on the project, read access to `raw` and `mart`, Data Editor on `mlops`, GCS Object Creator and Viewer on artifacts. |
-| Serving and batch service account | BigQuery Job User, read access to `raw` and `mart` for the referenced views, read access to deployment metadata and model artifacts. Batch also requires Data Editor on `mlops` to persist predictions. Assign separate identities for read-only API and batch writes. |
-| Astro worker identity | BigQuery access already required by ingestion and dbt, plus `roles/run.invoker` on each Cloud Run job. |
+| Serving and batch service account | BigQuery Job User, read access to `raw` and `mart` for the referenced views, read access to deployment metadata, prediction history and model artifacts. Batch also requires Data Editor on `mlops` to persist predictions. Assign separate identities for read-only API and batch writes. |
+| Astro worker identity | BigQuery access already required by ingestion and dbt, read access to `mlops.due_prediction_horizons` and its underlying tables, plus `roles/run.invoker` on each Cloud Run job. |
 
 ```bash
 export NFL_PROJECT=ba882-team03-kalshi
@@ -143,20 +153,47 @@ export API_URL="$(gcloud run services describe nfl-ml-api --region "$NFL_BQ_LOCA
 curl --fail-with-body -H "Authorization: Bearer $(gcloud auth print-identity-token)" "$API_URL/health"
 ```
 
-`POST /predict` accepts an authenticated JSON request such as `{"player_games":[{"player_id":"00-0031234","game_id":"2026_09_NE_BUF"}]}`. Replace both IDs with a real eligible row. It returns up to 200 scores with their cutoff, feature group and active model version. The worker checks kickoff again after scoring. Use the 15-minute batch schedule for automatic BigQuery predictions. The batch stores the first score per player and game, and weekly training backfills actuals from refreshed stats. For manual backfill with authorized ADC, run `python -m ml.batch --settle`.
+### Upgrade an existing deployment
 
-The default GCP project and region match Phase 1. Optional settings include `NFL_MART_DATASET` and `NFL_MLOPS_DATASET` for the Python components, `NFL_STATS_MAX_AGE_HOURS` for controlled training backfills, and `NFL_TRAIN_JOB` / `NFL_BATCH_JOB` for the Astro worker. Deploy a new image when the feature contract changes and increment `FEATURE_VERSION`. Run the dbt contract tests before activating that image.
+1. Pause `nfl_ml_batch` and let any running old batch jobs finish. Keep weekly training on its existing stats-ready schedule.
+2. As an authorized deployment operator, build the ML dbt models including `ml_game_prediction_windows` and `ml_player_week_inference`. The existing `dbt build --select '+tag:ml'` command includes both.
+3. Run `python -m ml.warehouse` with deployment ADC. It adds nullable snapshot metadata to the existing table, seeds final-horizon completion from legacy rows, and recreates the due-work, history, and monitoring views. Legacy predictions retain their original scoring timestamp and use their stored cutoff as the original feature as-of time.
+4. Build the image and update the API, batch job, and Astro code using the deployment commands above. The current model artifact and training feature version remain valid. For an upgrade, run the batch smoke check and the API checks below before resuming `nfl_ml_batch`. Weekly training can continue using the previous image with the upgraded schema while the rollout is underway.
+5. In monitoring dashboards add a `prediction_horizon` filter. Use `1h` for final-forecast monitoring and the exact-cutoff training comparison for the benchmark.
+
+Astro checks the due-work view every 15 minutes. It launches the batch job only when an active deployment exists and a current game horizon has not been processed. The job records one snapshot per player, game and horizon. A transaction records the forecasts and completion together, including an empty game window. Retries preserve the first snapshot. If an earlier window was missed, the batch scores the current horizon. It rechecks kickoff, stage and schedule time before inserting. Weekly training settles actuals across all stored horizons. For manual settlement, run `python -m ml.batch --settle`.
+
+### API and demo smoke checks
+
+```bash
+# Supply real player and game IDs for a scheduled game within seven days.
+curl --fail-with-body -X POST "$API_URL/predict" \
+  -H "Authorization: Bearer $(gcloud auth print-identity-token)" \
+  -H 'Content-Type: application/json' \
+  --data '{"player_games":[{"player_id":"YOUR_PLAYER_ID","game_id":"YOUR_GAME_ID"}]}'
+
+# Read prior snapshots for the same game, including after kickoff.
+curl --fail-with-body -H "Authorization: Bearer $(gcloud auth print-identity-token)" \
+  "$API_URL/predictions/YOUR_GAME_ID/YOUR_PLAYER_ID"
+
+# Replay saved forecasts from games that have kicked off, with their original timestamps and model versions.
+curl --fail-with-body -H "Authorization: Bearer $(gcloud auth print-identity-token)" "$API_URL/demo"
+```
+
+Live responses carry the as-of time, horizon, `preliminary` flag, model version and news coverage. The request scores on demand. Scheduled jobs own the persisted snapshots. History is read from the warehouse and needs no active model. Demo responses set `source=historical_replay` and replay the original stored values. If no stored game has kicked off, demo shows recent saved forecasts marked `stored_snapshot`. Demo returns 404 until the batch job has stored at least one forecast. Historical schedule and stats lack revision timestamps, so demo uses the retained scoring snapshots.
+
+The default GCP project and region match Phase 1. Optional settings include `NFL_MART_DATASET` and `NFL_MLOPS_DATASET` for the Python components, `NFL_STATS_MAX_AGE_HOURS` for controlled training backfills, and `NFL_TRAIN_JOB` / `NFL_BATCH_JOB` for the Astro worker. Set `NFL_MLOPS_DATASET` on Astro if you override the registry dataset.
 
 ## Monitoring and reporting
 
 | Relation | Use in Looker Studio |
 | --- | --- |
 | `mlops.prediction_outcomes` | Display predicted and actual PPR as separate series. A null actual means the row has yet to settle or has no observed label. |
-| `mlops.weekly_prediction_monitoring` | Compare MAE, RMSE, prediction count, scored count, last training time and full-news coverage by week, model version, and position. A null position identifies the weekly aggregate. |
-| `mlops.weekly_feature_missingness` | Track missing-feature counts and rates by feature, week and deployment. |
+| `mlops.weekly_prediction_monitoring` | Compare MAE, RMSE, prediction count, scored count, last training time and full-news coverage by week, horizon, model version and position. A null position identifies the weekly aggregate. |
+| `mlops.weekly_feature_missingness` | Track missing-feature counts and rates by feature, week, horizon and deployment. |
 | `mlops.training_data_freshness` | Compare latest estimated label availability and covered rows with the weekly stats schedule. Check Airflow logs and the raw table modified time to diagnose delays. |
 | `mlops.model_comparison` | Filter by run and stage. Use `all/stats/rolling_mean` for the historical baseline and `covered` for the paired stats versus news comparison. Filter null position for overall comparison. |
 
-Training uses a weekly single-task CPU job with no resident training worker. The API scales to zero, and the batch DAG launches a Cloud Run job only during an NFL pregame window. Artifacts and training snapshots are stored by immutable version. Use bucket retention and lifecycle policies that preserve the active artifact and enough historical versions to reproduce course results.
+Training uses a weekly single-task CPU job with no resident training worker. The API scales to zero, and the batch DAG launches a Cloud Run job only for a due NFL forecast horizon. Artifacts and training snapshots are stored by immutable version. Use bucket retention and lifecycle policies that preserve the active artifact and enough historical versions to reproduce course results.
 
 The branch contains deployment configuration and local tests. Live BigQuery row counts, real model metrics and active Cloud Run or Astro deployments require team credentials and execution in the project.
