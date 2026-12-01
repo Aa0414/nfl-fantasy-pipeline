@@ -25,3 +25,11 @@ models:
       - dbt_utils.unique_combination_of_columns:
           arguments:
             combination_of_columns: [player_id, game_id]
+    columns:
+      - name: as_of_timestamp
+        data_tests: [not_null]
+      - name: prediction_horizon
+        data_tests:
+          - accepted_values:
+              arguments:
+                values: ['7d', '24h', '1h']

@@ -1,5 +1,17 @@
-select i.*
-from {{ ref('ml_player_game_inputs') }} i
-join {{ ref('dim_game') }} g using (game_id)
-where not g.is_played and i.kickoff_ts_utc > current_timestamp()
-    and i.kickoff_ts_utc <= timestamp_add(current_timestamp(), interval 7 day)
+{% set live_games_sql %}
+    select game_id, season, week, kickoff_ts_utc, home_team, away_team,
+        as_of_timestamp as prediction_cutoff
+    from {{ ref('ml_game_prediction_windows') }}
+{% endset %}
+
+with live_candidates as (
+    {{ ml_candidate_features(live_games_sql, ref('ml_observed_player_games')) }}
+),
+
+live_inputs as (
+    {{ ml_news_features('live_candidates', live_tags=true) }}
+)
+
+select i.*, w.as_of_timestamp, w.prediction_horizon
+from live_inputs i
+join {{ ref('ml_game_prediction_windows') }} w using (game_id)
