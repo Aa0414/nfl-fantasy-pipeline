@@ -56,25 +56,28 @@ def nfl_ml_training():
 )
 def nfl_ml_batch():
     @task.short_circuit
-    def game_window_open():
+    def predictions_due():
+        import os
+        import re
+
         from google.cloud import bigquery
 
+        dataset = os.environ.get("NFL_MLOPS_DATASET", "mlops")
+        if not re.fullmatch(r"[A-Za-z0-9_]+", dataset):
+            raise ValueError("Invalid NFL_MLOPS_DATASET")
         client = bigquery.Client(project=PROJECT, location=REGION)
         result = client.query(f"""
             select exists (
-                select 1 from `{PROJECT}.mart.dim_game`
-                where game_type = 'REG' and not is_played
-                    and kickoff_ts_utc > current_timestamp()
-                    and kickoff_ts_utc <= timestamp_add(current_timestamp(), interval 1 hour)
-            ) as open
+                select 1 from `{PROJECT}.{dataset}.due_prediction_horizons`
+            ) as predictions_due
         """, location=REGION).result()
-        return next(iter(result)).open
+        return next(iter(result)).predictions_due
 
     @task(execution_timeout=timedelta(minutes=15))
     def predict_games():
         run_cloud_job("NFL_BATCH_JOB", "nfl-ml-batch", timeout=750)
 
-    game_window_open() >> predict_games()
+    predictions_due() >> predict_games()
 
 
 nfl_ml_training()
