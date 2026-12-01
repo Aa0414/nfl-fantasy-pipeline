@@ -124,7 +124,7 @@ def test_history_and_demo_replay_saved_scores_without_active_model(monkeypatch, 
         assert replay["predicted_ppr"] == original["predicted_ppr"]
 
 
-def test_batch_closes_empty_window_and_skips_when_nothing_is_due(monkeypatch, model):
+def test_batch_records_empty_attempt_and_skips_when_nothing_is_due(monkeypatch, model):
     frame = features().assign(window_game_id="game1", window_horizon="7d",
                               window_as_of=AS_OF, window_kickoff=AS_OF + timedelta(days=6))
     empty = frame.assign(player_id=None)
@@ -135,7 +135,7 @@ def test_batch_closes_empty_window_and_skips_when_nothing_is_due(monkeypatch, mo
 
     def write(_, windows, output):
         submissions.append((windows, output))
-        return SimpleNamespace(inserted=0, completed_windows=1)
+        return SimpleNamespace(inserted=0, attempted_windows=1)
     monkeypatch.setattr(batch, "write_batch", write)
     batch.batch(None)
     batch.batch(None)
