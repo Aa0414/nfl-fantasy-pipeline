@@ -41,6 +41,34 @@ def active_deployment(bq):
     return rows[0] if rows else None
 
 
+def due_prediction_sql():
+    """A cheap gate over game windows and the attempt ledger."""
+    return f"""
+        with windows as (
+            select w.*, b.prediction_count,
+                timestamp_add(b.completed_at, interval (
+                    case
+                        when b.attempt_count is null then 0
+                        when w.prediction_horizon = '1h' then 15
+                        when w.prediction_horizon = '24h' then
+                            case b.attempt_count when 1 then 30 when 2 then 120 else 360 end
+                        else case b.attempt_count when 1 then 60 when 2 then 360 else 1440 end
+                    end
+                ) minute) as retry_not_before
+            from {mart('ml_game_prediction_windows')} w
+            left join {ops('prediction_batch_runs')} b using (game_id, prediction_horizon)
+        )
+        select * except (prediction_count) from windows
+        where (prediction_count is null
+            or (prediction_count = 0 and as_of_timestamp >= retry_not_before))
+            and exists (
+                select 1 from {ops('active_deployments')} a
+                join {ops('model_versions')} v using (model_version)
+                where a.model_name = 'weekly-ppr'
+            )
+    """
+
+
 def bootstrap(bq):
     query(bq, f"""
     create schema if not exists `{PROJECT}.{DATASET}` options(location='{LOCATION}');
@@ -77,14 +105,16 @@ def bootstrap(bq):
         missing_features array<string>, actual_ppr float64, prediction_error float64,
         prediction_horizon string, as_of_timestamp timestamp, kickoff_ts_utc timestamp
     ) partition by date(prediction_timestamp) cluster by season, week, game_id;
-    alter table {ops('player_week_predictions')} add column if not exists prediction_horizon string;
-    alter table {ops('player_week_predictions')} add column if not exists as_of_timestamp timestamp;
-    alter table {ops('player_week_predictions')} add column if not exists kickoff_ts_utc timestamp;
+    alter table {ops('player_week_predictions')}
+        add column if not exists prediction_horizon string,
+        add column if not exists as_of_timestamp timestamp,
+        add column if not exists kickoff_ts_utc timestamp;
     create table if not exists {ops('prediction_batch_runs')} (
         game_id string not null, prediction_horizon string not null,
         as_of_timestamp timestamp not null, completed_at timestamp not null,
-        prediction_count int64 not null
+        prediction_count int64 not null, attempt_count int64
     ) cluster by game_id;
+    alter table {ops('prediction_batch_runs')} add column if not exists attempt_count int64;
     -- Legacy rows were generated in the final window. Preserve the existing row bytes.
     merge {ops('prediction_batch_runs')} t
     using (
@@ -97,16 +127,7 @@ def bootstrap(bq):
     when not matched then insert (game_id, prediction_horizon, as_of_timestamp, completed_at, prediction_count)
     values (s.game_id, s.prediction_horizon, s.as_of_timestamp, s.completed_at, s.prediction_count);
     create or replace view {ops('due_prediction_horizons')} as
-    select w.*
-    from {mart('ml_game_prediction_windows')} w
-    where not exists (
-        select 1 from {ops('prediction_batch_runs')} b
-        where b.game_id = w.game_id and b.prediction_horizon = w.prediction_horizon
-    ) and exists (
-        select 1 from {ops('active_deployments')} a
-        join {ops('model_versions')} v using (model_version)
-        where a.model_name = 'weekly-ppr'
-    );
+    {due_prediction_sql()};
     create or replace view {ops('prediction_history')} as
     select p.* except (prediction_horizon, as_of_timestamp, kickoff_ts_utc),
         coalesce(p.prediction_horizon, '1h') as prediction_horizon,

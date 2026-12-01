@@ -29,7 +29,7 @@ def upcoming(bq, player_games):
 
 
 def due_features(bq):
-    # A left join records empty windows without launching repeated scoring jobs for them.
+    # A left join lets the transaction record empty attempts and apply retry backoff.
     # Both views use the same warehouse clock and source snapshot for this query.
     return data_frame(query(bq, f"""
         select w.game_id as window_game_id, w.prediction_horizon as window_horizon,
@@ -87,7 +87,9 @@ def write_batch(bq, windows, output):
             on d.game_id = json_value(w, '$.game_id')
             and d.prediction_horizon = json_value(w, '$.horizon')
             and d.kickoff_ts_utc = timestamp(json_value(w, '$.kickoff'))
-        where timestamp(json_value(w, '$.as_of')) <= d.as_of_timestamp;
+        where timestamp(json_value(w, '$.as_of')) <= d.as_of_timestamp
+            and (d.retry_not_before is null
+                or timestamp(json_value(w, '$.as_of')) >= d.retry_not_before);
 
         create temp table commit_predictions as
         select json_value(r, '$.player_id') as player_id, w.game_id, w.prediction_horizon,
@@ -122,14 +124,21 @@ def write_batch(bq, windows, output):
         );
         set inserted = @@row_count;
 
-        insert into {ops('prediction_batch_runs')}
-            (game_id, prediction_horizon, as_of_timestamp, completed_at, prediction_count)
-        select w.game_id, w.prediction_horizon, w.as_of_timestamp, current_timestamp(), count(p.player_id)
-        from commit_windows w
-        left join commit_predictions p using (game_id, prediction_horizon)
-        group by 1, 2, 3;
+        merge {ops('prediction_batch_runs')} t
+        using (
+            select w.game_id, w.prediction_horizon, w.as_of_timestamp, count(p.player_id) as prediction_count
+            from commit_windows w
+            left join commit_predictions p using (game_id, prediction_horizon)
+            group by 1, 2, 3
+        ) s on t.game_id = s.game_id and t.prediction_horizon = s.prediction_horizon
+        when matched and t.prediction_count = 0 then update set
+            as_of_timestamp = s.as_of_timestamp, completed_at = current_timestamp(),
+            prediction_count = s.prediction_count, attempt_count = coalesce(t.attempt_count, 1) + 1
+        when not matched then insert (
+            game_id, prediction_horizon, as_of_timestamp, completed_at, prediction_count, attempt_count
+        ) values (s.game_id, s.prediction_horizon, s.as_of_timestamp, current_timestamp(), s.prediction_count, 1);
         commit transaction;
-        select inserted as inserted, (select count(*) from commit_windows) as completed_windows;
+        select inserted as inserted, (select count(*) from commit_windows) as attempted_windows;
     """, windows=dumps(windows), rows=dumps(output))))
 
 
@@ -140,7 +149,7 @@ def batch(bq):
         return
     frame = due_features(bq)
     if frame.empty:
-        LOGGER.info("Skipping batch: no unprocessed horizons are due")
+        LOGGER.info("Skipping batch: no forecast horizons are due")
         return
     window_columns = ["window_game_id", "window_horizon", "window_kickoff", "window_as_of"]
     windows = [
@@ -150,7 +159,7 @@ def batch(bq):
     eligible = frame.loc[frame.player_id.notna()]
     output = predictions(eligible, deployment) if not eligible.empty else []
     result = write_batch(bq, windows, output)
-    LOGGER.info("Inserted %s snapshots across %s completed horizons", result.inserted, result.completed_windows)
+    LOGGER.info("Inserted %s snapshots across %s attempted horizons", result.inserted, result.attempted_windows)
 
 
 def settle(bq):
