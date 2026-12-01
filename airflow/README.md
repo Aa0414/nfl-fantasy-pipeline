@@ -47,4 +47,4 @@ The Astronomer CLI is maintained with love by the Astronomer team. To report a b
 NFL Phase 2
 ===========
 
-The `nfl_ml_training` DAG consumes the stats-ready asset emitted by a successful stats-triggered Cosmos build, then invokes the Cloud Run training job. The `nfl_ml_batch` DAG checks the schedule every 15 minutes and invokes batch inference in the pregame window. See the [Phase 2 runbook](../docs/phase2-mlops.md) for deployment and verification.
+The `nfl_ml_training` DAG consumes the stats-ready asset emitted by a successful stats-triggered Cosmos build, then invokes the Cloud Run training job. The `nfl_ml_batch` DAG checks for an unprocessed 7-day, 24-hour, or one-hour forecast every 15 minutes and invokes batch inference only when a forecast is due. See the [Phase 2 runbook](../docs/phase2-mlops.md) for deployment and verification.
