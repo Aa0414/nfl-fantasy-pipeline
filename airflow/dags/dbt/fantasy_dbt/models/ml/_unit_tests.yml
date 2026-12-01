@@ -1,0 +1,44 @@
+version: 2
+
+unit_tests:
+  - name: player_features_use_only_eligible_prior_games
+    model: ml_player_game_candidates
+    given:
+      - input: ref('dim_game')
+        rows:
+          - {game_id: future, season: 2026, week: 6, kickoff_ts_utc: '2026-10-15 20:00:00+00', home_team: A, away_team: B, game_type: REG}
+      - input: ref('ml_observed_player_games')
+        rows:
+          - {player_id: p, game_id: past1, season: 2026, week: 3, position: WR, team: A, name_norm: player, kickoff_ts_utc: '2026-09-26 20:00:00+00', label_available_at: '2026-09-27 04:00:00+00', fantasy_points_ppr: 4, targets: 2, receptions: 1, rushing_yards: 0, passing_yards: 0}
+          - {player_id: p, game_id: past2, season: 2026, week: 4, position: WR, team: A, name_norm: player, kickoff_ts_utc: '2026-10-03 20:00:00+00', label_available_at: '2026-10-04 04:00:00+00', fantasy_points_ppr: 8, targets: 4, receptions: 3, rushing_yards: 0, passing_yards: 0}
+          - {player_id: p, game_id: unavailable, season: 2026, week: 5, position: WR, team: A, name_norm: player, kickoff_ts_utc: '2026-10-15 16:00:00+00', label_available_at: '2026-10-16 00:00:00+00', fantasy_points_ppr: 999, targets: 99, receptions: 99, rushing_yards: 99, passing_yards: 99}
+          - {player_id: p, game_id: same_week, season: 2026, week: 6, position: WR, team: A, name_norm: player, kickoff_ts_utc: '2026-10-14 14:00:00+00', label_available_at: '2026-10-14 22:00:00+00', fantasy_points_ppr: 999, targets: 99, receptions: 99, rushing_yards: 99, passing_yards: 99}
+          - {player_id: q, game_id: old_team, season: 2026, week: 3, position: QB, team: A, name_norm: second, kickoff_ts_utc: '2026-09-26 20:00:00+00', label_available_at: '2026-09-27 04:00:00+00', fantasy_points_ppr: 8, targets: 0, receptions: 0, rushing_yards: 4, passing_yards: 100}
+          - {player_id: q, game_id: latest_team, season: 2026, week: 4, position: QB, team: C, name_norm: second, kickoff_ts_utc: '2026-10-03 20:00:00+00', label_available_at: '2026-10-04 04:00:00+00', fantasy_points_ppr: 9, targets: 0, receptions: 0, rushing_yards: 6, passing_yards: 110}
+    expect:
+      rows:
+        - {player_id: p, game_id: future, team: A, opponent: B, is_home: 1, ppr_lag_1: 8, ppr_avg_3: 6, ppr_avg_5: 6, ppr_sd_3: 2, targets_avg_3: 3, receptions_avg_3: 2}
+
+  - name: game_prediction_horizons_use_exact_time_boundaries
+    model: ml_game_prediction_windows
+    overrides:
+      macros:
+        ml_inference_clock: "timestamp('2026-10-15 00:00:00+00')"
+    given:
+      - input: ref('dim_game')
+        rows:
+          - {game_id: outside, season: 2026, week: 7, kickoff_ts_utc: '2026-10-22 00:00:01+00', home_team: A, away_team: B, is_played: false, game_type: REG}
+          - {game_id: initial, season: 2026, week: 7, kickoff_ts_utc: '2026-10-22 00:00:00+00', home_team: A, away_team: B, is_played: false, game_type: REG}
+          - {game_id: before_update, season: 2026, week: 6, kickoff_ts_utc: '2026-10-16 00:00:01+00', home_team: A, away_team: B, is_played: false, game_type: REG}
+          - {game_id: updated, season: 2026, week: 6, kickoff_ts_utc: '2026-10-16 00:00:00+00', home_team: A, away_team: B, is_played: false, game_type: REG}
+          - {game_id: before_final, season: 2026, week: 6, kickoff_ts_utc: '2026-10-15 01:00:01+00', home_team: A, away_team: B, is_played: false, game_type: REG}
+          - {game_id: final, season: 2026, week: 6, kickoff_ts_utc: '2026-10-15 01:00:00+00', home_team: A, away_team: B, is_played: false, game_type: REG}
+          - {game_id: kicked_off, season: 2026, week: 6, kickoff_ts_utc: '2026-10-15 00:00:00+00', home_team: A, away_team: B, is_played: false, game_type: REG}
+          - {game_id: played, season: 2026, week: 6, kickoff_ts_utc: '2026-10-15 01:00:00+00', home_team: A, away_team: B, is_played: true, game_type: REG}
+    expect:
+      rows:
+        - {game_id: initial, prediction_horizon: '7d'}
+        - {game_id: before_update, prediction_horizon: '7d'}
+        - {game_id: updated, prediction_horizon: '24h'}
+        - {game_id: before_final, prediction_horizon: '24h'}
+        - {game_id: final, prediction_horizon: '1h'}

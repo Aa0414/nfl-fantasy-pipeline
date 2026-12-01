@@ -22,3 +22,7 @@ models:
     marts:
       +materialized: table
       +schema: mart
+    ml:
+      +materialized: view
+      +schema: mart
+      +tags: [ml]

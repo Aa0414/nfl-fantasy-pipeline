@@ -8,3 +8,4 @@ opentelemetry-sdk==1.45.1
 google-cloud-bigquery
 
 astronomer-cosmos>=1.16,<2
+google-cloud-run>=0.10,<1

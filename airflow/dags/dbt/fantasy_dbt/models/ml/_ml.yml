@@ -1,0 +1,35 @@
+version: 2
+
+models:
+  - name: ml_player_week_features
+    description: Labeled regular-season player-games with point-in-time features and a known prior team.
+    data_tests:
+      - dbt_utils.unique_combination_of_columns:
+          arguments:
+            combination_of_columns: [player_id, game_id]
+      - dbt_utils.expression_is_true:
+          arguments:
+            expression: label_available_at > prediction_cutoff
+    columns:
+      - name: player_id
+        data_tests: [not_null]
+      - name: game_id
+        data_tests: [not_null]
+      - name: fantasy_points_ppr
+        data_tests: [not_null]
+      - name: prediction_cutoff
+        data_tests: [not_null]
+  - name: ml_player_week_inference
+    description: Scheduled player-games inferred from recent participation on the player's last observed team.
+    data_tests:
+      - dbt_utils.unique_combination_of_columns:
+          arguments:
+            combination_of_columns: [player_id, game_id]
+    columns:
+      - name: as_of_timestamp
+        data_tests: [not_null]
+      - name: prediction_horizon
+        data_tests:
+          - accepted_values:
+              arguments:
+                values: ['7d', '24h', '1h']
