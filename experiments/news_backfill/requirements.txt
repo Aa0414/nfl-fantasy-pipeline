@@ -1,0 +1,10 @@
+numpy==2.0.2
+pandas==2.2.3
+scikit-learn==1.6.1
+joblib==1.5.3
+matplotlib
+feedparser
+requests
+google-cloud-bigquery>=3.25,<4
+db-dtypes
+pyarrow
