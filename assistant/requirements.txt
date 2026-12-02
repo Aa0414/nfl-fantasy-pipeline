@@ -1,0 +1,4 @@
+google-cloud-bigquery>=3.25,<4
+db-dtypes
+google-genai>=1.0
+streamlit>=1.40
