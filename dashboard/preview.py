@@ -64,11 +64,12 @@ def forecast_fixture():
     kickoff = pd.Timestamp("2026-12-06 18:00:00", tz="UTC")
     return pd.DataFrame([
         (2026, 13, player["full_name"], player["position"], player["team"], "LAC", horizon,
-         kickoff - pd.Timedelta(hours=hours), kickoff, 18.5 - i + hours / 168, None, "stats")
+         kickoff - dt.timedelta(hours=hours), kickoff, 18.5 - i + hours / 168, None, "stats")
         for i, player in enumerate(DEMO_PLAYERS)
         for horizon, hours in [("7d", 162), ("24h", 24), ("1h", 1)]
     ], columns=["season", "week", "player", "position", "home_team", "away_team", "horizon",
-                "prediction_timestamp", "kickoff_ts_utc", "predicted_ppr", "actual_ppr", "feature_group"])
+                "prediction_timestamp", "kickoff_ts_utc", "predicted_ppr", "actual_ppr", "feature_group"]
+    ).assign(model_version=RUN_ID, preliminary=lambda rows: rows.horizon.ne("1h"))
 
 
 def demo_read(name, **params):
@@ -85,9 +86,11 @@ def demo_read(name, **params):
         return pd.DataFrame(rows, columns=["player", "team", "position", "actual_ppr", "baseline_ppr"])
     if name == "model_status":
         return pd.DataFrame([dict(
-            run_id=RUN_ID, latest_week=202612, finished_at=pd.Timestamp("2026-12-01 22:30", tz="UTC"),
-            decision="retained", reason="The candidate did not improve on the rolling baseline.",
-            baseline_mae=4.86, candidate_mae=5.04, stats_algorithm="rolling_mean",
+            model_name="weekly-ppr", model_version=RUN_ID, run_id=RUN_ID, latest_week=202612,
+            trained_at=pd.Timestamp("2026-12-01 22:30", tz="UTC"),
+            decision="promoted", reason="Initialized the rolling baseline.",
+            baseline_mae=4.86, mae=4.86, rmse=6.20, r2=None, improvement_pct=0.0,
+            stats_algorithm="rolling_mean",
             news_algorithm=None, full_coverage_rows=0, labeled_player_games=312,
         )])
     if name == "model_comparison":
@@ -101,7 +104,7 @@ def demo_read(name, **params):
     if name in ("forecast_summary", "forecasts"):
         records = forecast_fixture()
         if name == "forecast_summary":
-            return (records.groupby(["season", "week", "horizon"], as_index=False)
+            return (records.groupby(["season", "week", "horizon", "model_version"], as_index=False)
                     .agg(snapshots=("horizon", "size"), scored=("actual_ppr", "count"),
                          latest_prediction=("prediction_timestamp", "max"))
                     .assign(mae=None))

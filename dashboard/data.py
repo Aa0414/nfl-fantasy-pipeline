@@ -80,26 +80,31 @@ QUERIES = {
         ORDER BY actual_ppr DESC, player LIMIT 15
     """,
     "model_status": f"""
-        WITH latest AS (
-            SELECT run_id, latest_week, finished_at, decision, reason,
-                SAFE_CAST(JSON_VALUE(report, '$.candidate.mae') AS FLOAT64) AS candidate_mae,
-                SAFE_CAST(JSON_VALUE(report, '$.rolling_baseline.mae') AS FLOAT64) AS baseline_mae
-            FROM {OPS}.training_runs` WHERE status = 'succeeded'
-            ORDER BY finished_at DESC LIMIT 1
-        ), active AS (
-            SELECT a.model_version, a.promoted_at,
+        WITH registered AS (
+            SELECT a.model_name, a.model_version, v.created_at AS trained_at,
+                r.run_id, r.latest_week, r.decision, r.reason,
                 JSON_VALUE(r.report, '$.artifact_stats_algorithm') AS stats_algorithm,
-                JSON_VALUE(r.report, '$.artifact_news_algorithm') AS news_algorithm
+                JSON_VALUE(r.report, '$.artifact_news_algorithm') AS news_algorithm,
+                SAFE_CAST(JSON_VALUE(r.report, '$.rolling_baseline.mae') AS FLOAT64) AS baseline_mae,
+                IF(STARTS_WITH(r.reason, 'Initialized the rolling baseline.'),
+                   JSON_QUERY(r.report, '$.rolling_baseline'),
+                   JSON_QUERY(r.report, '$.candidate')) AS metrics
             FROM {OPS}.active_deployments` a
-            LEFT JOIN {OPS}.training_runs` r ON a.model_version = r.run_id
+            JOIN {OPS}.model_versions` v USING (model_name, model_version)
+            LEFT JOIN {OPS}.training_runs` r
+                ON r.run_id = v.model_version AND r.dataset_version = v.dataset_version
+                AND r.status = 'succeeded' AND r.decision = 'promoted'
             WHERE a.model_name = 'weekly-ppr'
+        ), scored AS (
+            SELECT * EXCEPT (metrics),
+                SAFE_CAST(JSON_VALUE(metrics, '$.mae') AS FLOAT64) AS mae,
+                SAFE_CAST(JSON_VALUE(metrics, '$.rmse') AS FLOAT64) AS rmse,
+                SAFE_CAST(JSON_VALUE(metrics, '$.r2') AS FLOAT64) AS r2
+            FROM registered
         )
-        SELECT recent.*, deployed.*, labeled_player_games, full_coverage_rows
-        FROM (
-            SELECT (SELECT AS STRUCT * FROM latest) AS recent,
-                (SELECT AS STRUCT * FROM active) AS deployed, f.*
-            FROM {OPS}.training_data_freshness` f
-        )
+        SELECT scored.*, 100 * SAFE_DIVIDE(baseline_mae - mae, baseline_mae) AS improvement_pct,
+            f.labeled_player_games, f.full_coverage_rows
+        FROM scored CROSS JOIN {OPS}.training_data_freshness` f
     """,
     "model_comparison": f"""
         SELECT cohort, feature_group, algorithm, stage, observations, weeks, mae, rmse, r2
@@ -107,23 +112,30 @@ QUERIES = {
         ORDER BY stage, cohort, feature_group, mae
     """,
     "forecast_summary": f"""
-        SELECT season, week, prediction_horizon AS horizon, COUNT(*) AS snapshots,
+        SELECT season, week, prediction_horizon AS horizon, model_version, COUNT(*) AS snapshots,
             COUNT(actual_ppr) AS scored, MAX(prediction_timestamp) AS latest_prediction,
             AVG(ABS(prediction_error)) AS mae
-        FROM {OPS}.prediction_outcomes` GROUP BY 1, 2, 3 ORDER BY 1 DESC, 2 DESC
+        FROM {OPS}.prediction_outcomes` GROUP BY 1, 2, 3, 4 ORDER BY 1 DESC, 2 DESC, 3, 4
     """,
     "forecasts": f"""
         SELECT COALESCE(d.full_name, o.player_id) AS player, o.position, g.home_team, g.away_team,
             o.prediction_horizon AS horizon, o.prediction_timestamp, o.kickoff_ts_utc,
-            o.predicted_ppr, o.actual_ppr, o.feature_group
+            o.predicted_ppr, o.actual_ppr, o.model_version, o.feature_group,
+            o.prediction_horizon IN ('7d', '24h') AS preliminary
         FROM {OPS}.prediction_outcomes` o
         LEFT JOIN {MART}.dim_player` d USING (player_id)
         LEFT JOIN {MART}.dim_game` g USING (game_id)
         WHERE o.season = @season AND o.week = @week
           AND (@horizon = 'All horizons' OR o.prediction_horizon = @horizon)
           AND (@position = 'All positions' OR o.position = @position)
-        ORDER BY o.kickoff_ts_utc, o.predicted_ppr DESC, o.prediction_timestamp DESC, player
+        ORDER BY o.kickoff_ts_utc, o.predicted_ppr DESC, o.prediction_timestamp DESC, o.game_id, o.player_id, horizon
         LIMIT 450
+    """,
+    "news_effect": f"""
+        SELECT algorithm, stage, player_games, weeks, mae_stats, mae_news,
+            mae_change, pct_change, ci95_low, ci95_high
+        FROM `{PROJECT}.experiments.news_experiment_news_effect`
+        WHERE stage = @stage ORDER BY algorithm
     """,
     "label_counts": LABEL_WINDOW + """
         SELECT source, classified, event_type, direction, severity, COUNT(*) AS headlines,
