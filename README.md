@@ -268,4 +268,8 @@ Our workflow includes:
 
 Phase 2 adds player-game PPR features, temporal model comparison, a weekly training workflow, and Cloud Run serving configuration. The research question is whether pregame news improves weekly predictions on player-games with observed news coverage. See the [Phase 2 runbook](docs/phase2-mlops.md) for setup, evaluation, and data limitations.
 
-Headline classification for injuries, trades, and roster changes remains future work.
+The dashboard can report existing headline labels. Production PPR training uses the news features documented in the Phase 2 runbook.
+
+## Final Project Streamlit App
+
+The [Streamlit dashboard](dashboard/README.md) covers the news pipeline, PPR model performance, headline classification, and the Gemini fantasy assistant. The dashboard reads production reporting and forecasts from BigQuery. The independent [Google News backfill experiment](experiments/news_backfill/README.md) has its own evaluation.

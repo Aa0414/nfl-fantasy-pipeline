@@ -8,9 +8,11 @@ No Streamlit here, so it can be tested from the command line:
 """
 import argparse
 import datetime as dt
+import logging
 import os
 import re
 
+from google.api_core.exceptions import Forbidden, NotFound
 from google.cloud import bigquery
 
 PROJECT = os.environ.get("NFL_PROJECT", "ba882-team03-kalshi")
@@ -27,6 +29,7 @@ MLOPS = f"`{PROJECT}.mlops`"
 NEWS_DAYS = 7
 MAX_HEADLINES = 20
 RECENT_GAMES = 5
+LOGGER = logging.getLogger(__name__)
 
 SYSTEM_PROMPT = """You are a fantasy football assistant for PPR leagues.
 Answer ONLY from the DATA block you are given: the model forecast, recent games and headlines.
@@ -34,6 +37,7 @@ Rules:
 - Cite headlines you rely on by their tag, e.g. [H2]. Do not invent news, injuries or stats.
 - If the DATA does not cover the question (e.g. no forecast, no recent news), say so plainly.
 - Mention the model's projected PPR points when there is one, and treat it as an estimate, not a promise.
+- If there is no saved forecast in the DATA, do not invent a point projection. Use the recent results and news.
 - Weigh recent news against the stats: injuries, returns and role changes matter more than hype pieces.
 - Give a clear recommendation when asked (start / sit / it's close), then 2-4 short reasons.
 - Keep it under 150 words. No gambling advice."""
@@ -79,7 +83,7 @@ def list_players():
         order by last_week_seen desc, full_name""", [])
 
 
-def get_context(player_id, as_of=None):
+def get_context(player_id, as_of=None, *, labels_table=None, include_forecast=True):
     """Everything the LLM is allowed to see about one player, as of a point in time."""
     as_of = _ts(as_of)
     p = [bigquery.ScalarQueryParameter("pid", "STRING", player_id),
@@ -88,19 +92,25 @@ def get_context(player_id, as_of=None):
     player = _run(f"""
         select player_id, full_name, position, team, injury_status, sleeper_status
         from {MART}.dim_player where player_id = @pid""", p[:1])
+    if not player:
+        return {"as_of": as_of, "player": None, "forecast": None, "games": [], "headlines": []}
 
-    # Latest forecast made before `as_of` for the player's next game.
-    forecast = _run(f"""
-        select f.game_id, f.season, f.week, f.predicted_ppr, f.prediction_horizon,
-               f.prediction_timestamp, f.feature_group, f.news_coverage, f.model_version,
-               g.kickoff_ts_utc, g.home_team, g.away_team
-        from {MLOPS}.prediction_history f
-        join {MART}.dim_game g using (game_id)
-        where f.player_id = @pid
-          and g.kickoff_ts_utc > @as_of
-          and f.prediction_timestamp <= @as_of
-        order by g.kickoff_ts_utc, f.prediction_timestamp desc
-        limit 1""", p)
+    forecast = []
+    if include_forecast:
+        try:
+            forecast = _run(f"""
+                select f.game_id, f.season, f.week, f.predicted_ppr, f.prediction_horizon,
+                       f.prediction_timestamp, f.feature_group, f.news_coverage, f.model_version,
+                       g.kickoff_ts_utc, g.home_team, g.away_team
+                from {MLOPS}.prediction_history f
+                join {MART}.dim_game g using (game_id)
+                where f.player_id = @pid
+                  and g.kickoff_ts_utc > @as_of
+                  and f.prediction_timestamp <= @as_of
+                order by g.kickoff_ts_utc, f.prediction_timestamp desc
+                limit 1""", p)
+        except (Forbidden, NotFound) as error:
+            LOGGER.warning("Forecast context unavailable: %s", error)
 
     games = _run(f"""
         select pw.season, pw.week, pw.team, pw.opponent_team, pw.fantasy_points_ppr,
@@ -112,9 +122,16 @@ def get_context(player_id, as_of=None):
         order by g.kickoff_ts_utc desc
         limit {RECENT_GAMES}""", p)
 
-    if LABELS_TABLE:
+    labels_table = LABELS_TABLE if labels_table is None else labels_table
+    if labels_table:
+        if not re.fullmatch(r"[a-z][a-z0-9-]+\.[A-Za-z0-9_]+\.[A-Za-z0-9_]+", labels_table):
+            raise ValueError("Expected a fully qualified BigQuery labels table")
         label_cols = "l.event_type, l.direction, l.severity"
-        label_join = f"left join `{LABELS_TABLE}` l on l.headline_id = h.headline_key"
+        label_join = f"""left join (
+            select headline_id, event_type, direction, severity
+            from `{labels_table}`
+            qualify row_number() over (partition by headline_id order by labeled_at desc) = 1
+        ) l on l.headline_id = h.headline_key"""
     else:
         label_cols = ("cast(null as string) as event_type, cast(null as string) as direction, "
                       "cast(null as string) as severity")
@@ -132,7 +149,7 @@ def get_context(player_id, as_of=None):
         order by h.published_at_utc desc
         limit {MAX_HEADLINES}""", p)
 
-    return {"as_of": as_of, "player": player[0] if player else None,
+    return {"as_of": as_of, "player": player[0],
             "forecast": forecast[0] if forecast else None, "games": games, "headlines": headlines}
 
 
@@ -156,7 +173,7 @@ def build_data_block(ctx):
                      f"vs {opp} ({where}), kickoff {fc['kickoff_ts_utc']:%a %b %d %H:%M} UTC; "
                      f"{fc['prediction_horizon']} forecast, features: {news}")
     else:
-        lines.append("MODEL FORECAST: none available for an upcoming game")
+        lines.append("MODEL FORECAST: none provided")
 
     lines.append(f"LAST {len(ctx['games'])} GAMES (newest first):")
     for g in ctx["games"]:
@@ -192,24 +209,29 @@ def _llm():
     return _client
 
 
-def answer(player_id, question, as_of=None):
+def answer(player_id, question, as_of=None, *, labels_table=None, include_forecast=True):
     """Returns {"answer": str, "headlines_cited": [...], "context": ctx, "prompt": str}."""
     from google.genai import types
 
-    ctx = get_context(player_id, as_of)
+    ctx = get_context(player_id, as_of, labels_table=labels_table, include_forecast=include_forecast)
     if ctx["player"] is None:
         return {"answer": f"No player found with id {player_id}.", "headlines_cited": [],
                 "context": ctx, "prompt": ""}
 
     prompt = f"DATA:\n{build_data_block(ctx)}\n\nQUESTION: {question.strip()}"
+    thinking = None
+    if LLM_MODEL.rsplit("/", 1)[-1].startswith("gemini-3"):
+        thinking = types.ThinkingConfig(thinking_level=types.ThinkingLevel.LOW)
     resp = _llm().models.generate_content(
         model=LLM_MODEL,
         contents=prompt,
-        config=types.GenerateContentConfig(system_instruction=SYSTEM_PROMPT, temperature=0.2),
+        config=types.GenerateContentConfig(system_instruction=SYSTEM_PROMPT, temperature=0.2,
+                                          max_output_tokens=2048, thinking_config=thinking),
     )
     text = (resp.text or "").strip() or "The model returned no answer. Try rephrasing the question."
     cited = sorted({int(n) for n in re.findall(r"\[H(\d+)\]", text)})
-    cited_headlines = [ctx["headlines"][n - 1] for n in cited if 0 < n <= len(ctx["headlines"])]
+    cited_headlines = [dict(ctx["headlines"][n - 1], citation=f"H{n}")
+                       for n in cited if 0 < n <= len(ctx["headlines"])]
     return {"answer": text, "headlines_cited": cited_headlines, "context": ctx, "prompt": prompt}
 
 

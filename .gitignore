@@ -2,6 +2,7 @@
 *-key.json
 service-account*.json
 .env
+.streamlit/secrets.toml
 __pycache__/
 .venv*/
 artifacts/

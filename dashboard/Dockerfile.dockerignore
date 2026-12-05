@@ -1,0 +1,9 @@
+**
+!assistant/
+!assistant/*.py
+!assistant/requirements.txt
+!dashboard/
+!dashboard/*.py
+!dashboard/requirements.txt
+!.streamlit/
+!.streamlit/config.toml
