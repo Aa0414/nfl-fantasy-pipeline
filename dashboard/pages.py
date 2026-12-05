@@ -11,7 +11,8 @@ from threading import Lock
 import altair as alt
 import pandas as pd
 import streamlit as st
-from google.auth.exceptions import DefaultCredentialsError
+from google.api_core.exceptions import GoogleAPICallError, RetryError
+from google.auth.exceptions import DefaultCredentialsError, GoogleAuthError
 
 from dashboard import data
 
@@ -157,8 +158,20 @@ def pipeline():
     st.caption("Top 15 by actual PPR. The baseline averages up to three preceding games.")
 
 
+def ml_rows(name, *, unavailable, **params):
+    try:
+        return data.read(name, **params)
+    except (GoogleAPICallError, RetryError, GoogleAuthError, TimeoutError):
+        logging.getLogger(__name__).exception("ML dashboard query failed: %s", name)
+        st.warning(unavailable)
+        return None
+
+
 def backtest_panel(run_id, holdout_week):
-    comparison = data.read("model_comparison", run_id=run_id)
+    comparison = ml_rows("model_comparison", run_id=run_id,
+                         unavailable="The active model’s backtest could not be loaded.")
+    if comparison is None:
+        return
     options = ["All eligible · stats only"]
     if comparison.cohort.eq("covered").any():
         options.append("Full news coverage · stats vs news")
@@ -231,7 +244,9 @@ def backtest_panel(run_id, holdout_week):
 
 
 def forecast_panel():
-    totals = data.read("forecast_summary")
+    totals = ml_rows("forecast_summary", unavailable="Saved forecasts could not be loaded.")
+    if totals is None:
+        return
     if totals.empty:
         st.info("The pipeline has not recorded any live forecasts yet.")
         return
@@ -248,16 +263,20 @@ def forecast_panel():
     a.metric("Saved forecasts", f"{snapshots:,}", border=True)
     b.metric("With actual PPR", f"{scored:,}", border=True)
     c.metric("Latest forecast", timestamp(sample.latest_prediction.max()), border=True)
-    st.caption("Counts include all positions. Each player-game can have a forecast at multiple horizons.")
+    st.caption("Counts include all positions. The 7d and 24h forecasts are preliminary.")
     if snapshots and not scored:
         st.info("Actual scores have not been linked to these forecasts yet.")
     elif scored:
-        display = sample[["horizon", "snapshots", "scored", "mae"]].copy()
+        display = sample[["horizon", "model_version", "snapshots", "scored", "mae"]].copy()
         st.dataframe(display, hide_index=True, width="stretch",
-                     column_config={"horizon": "Horizon", "snapshots": "Forecasts", "scored": "Scored",
+                     column_config={"horizon": "Horizon", "model_version": "Model version",
+                                    "snapshots": "Forecasts", "scored": "Scored",
                                     "mae": st.column_config.NumberColumn("Live MAE", format="%.2f")})
 
-    records = data.read("forecasts", season=season, week=week, horizon=horizon, position=position)
+    records = ml_rows("forecasts", season=season, week=week, horizon=horizon, position=position,
+                      unavailable="Forecast details could not be loaded.")
+    if records is None:
+        return
     if records.empty:
         st.info("No forecasts match these filters.")
         return
@@ -266,45 +285,95 @@ def forecast_panel():
         records[field] = records[field].map(timestamp)
     st.dataframe(records, hide_index=True, width="stretch",
                  column_order=["player", "position", "matchup", "horizon", "predicted_ppr", "actual_ppr",
-                               "prediction_timestamp", "kickoff_ts_utc", "feature_group"],
+                               "prediction_timestamp", "kickoff_ts_utc", "preliminary", "model_version", "feature_group"],
                  column_config={"player": "Player", "position": "Position", "matchup": "Matchup",
                                 "horizon": "Horizon", "predicted_ppr": st.column_config.NumberColumn(
                                     "Forecast PPR", format="%.2f"),
                                 "actual_ppr": st.column_config.NumberColumn("Actual PPR", format="%.2f"),
                                 "prediction_timestamp": "Saved at (UTC)", "kickoff_ts_utc": "Kickoff (UTC)",
+                                "preliminary": "Preliminary", "model_version": "Model version",
                                 "feature_group": "Features"})
     if len(records) == 450:
         st.caption("Showing up to 450 forecasts. Select a position or horizon to narrow the table.")
 
 
+def active_model_summary(state):
+    a, b, c = st.columns(3)
+    algorithm = state.stats_algorithm if pd.notna(state.stats_algorithm) else None
+    a.metric("Active stats model", ALGORITHMS.get(algorithm, algorithm or "Unavailable"), border=True)
+    b.metric("Holdout baseline MAE", f"{state.baseline_mae:.2f} PPR" if pd.notna(state.baseline_mae) else "—",
+             border=True, help="Rolling baseline in the active model’s holdout week.")
+    full, size = int(state.full_coverage_rows), int(state.labeled_player_games)
+    c.metric("Full news coverage", ratio(full, size), border=True, help=f"{full:,} of {size:,} feature rows.")
+
+    st.caption(f"{state.model_name} · Model version {state.model_version} · Registered {timestamp(state.trained_at)}")
+    if pd.notna(state.news_algorithm):
+        st.caption(f"News model for fully covered players · {ALGORITHMS.get(state.news_algorithm, state.news_algorithm)}")
+    if pd.isna(state.run_id):
+        st.info("Evaluation for the active model is unavailable.")
+        return
+    st.caption(f"{week_label(state.latest_week)} holdout")
+    for column, (label, value) in zip(st.columns(4), [
+        ("Active MAE (PPR)", state.mae), ("Active RMSE (PPR)", state.rmse),
+        ("Active R²", state.r2), ("MAE improvement", state.improvement_pct),
+    ]):
+        suffix = "%" if label == "MAE improvement" else ""
+        column.metric(label, f"{value:.2f}{suffix}" if pd.notna(value) else "—", border=True)
+    if pd.notna(state.reason):
+        st.caption(str(state.reason))
+
+
+def news_experiment_panel():
+    st.subheader("News Experiment")
+    st.caption("Google News backfill evaluation. MAE is in PPR points. Negative changes favor news features.")
+    if data.DEMO:
+        st.info("Experiment results are available in live mode.")
+        return
+
+    stage = st.selectbox("Experiment stage", ["all evaluation weeks", "selection", "holdout"],
+                         format_func=pretty)
+    effect = ml_rows("news_effect", stage=stage, unavailable="The experiment results could not be loaded.")
+    if effect is None:
+        return
+    if effect.empty:
+        st.info("No published experiment results match this stage.")
+        return
+    effect["algorithm"] = effect.algorithm.map(ALGORITHMS).fillna(effect.algorithm)
+    st.dataframe(effect, hide_index=True, width="stretch", column_config={
+        "algorithm": "Model", "stage": "Stage", "player_games": "Player-games", "weeks": "Weeks",
+        "mae_stats": st.column_config.NumberColumn("Stats-only MAE", format="%.2f"),
+        "mae_news": st.column_config.NumberColumn("MAE with news", format="%.2f"),
+        "mae_change": st.column_config.NumberColumn("MAE change", format="%+.2f"),
+        "pct_change": st.column_config.NumberColumn("Change (%)", format="%+.2f"),
+        "ci95_low": st.column_config.NumberColumn("95% CI lower", format="%+.2f"),
+        "ci95_high": st.column_config.NumberColumn("95% CI upper", format="%+.2f"),
+    })
+
+
 def machine_learning():
     st.title("ML Performance")
     st.caption("Compare historical model accuracy and review forecasts saved before kickoff.")
-    state = data.read("model_status").iloc[0]
-    a, b, c = st.columns(3)
-    active_model = state.stats_algorithm if pd.notna(state.stats_algorithm) else None
-    a.metric("Active stats model", ALGORITHMS.get(active_model, active_model or "Unavailable"), border=True)
-    b.metric("Holdout baseline MAE", f"{state.baseline_mae:.2f} PPR" if pd.notna(state.baseline_mae) else "—",
-             border=True, help="Mean absolute error of the rolling PPR baseline in the latest holdout week.")
-    full, size = int(state.full_coverage_rows), int(state.labeled_player_games)
-    c.metric("Full news coverage", ratio(full, size), border=True, help=f"{full:,} of {size:,} feature rows.")
-    if pd.notna(state.finished_at):
-        action = pretty(state.decision) if pd.notna(state.decision) else "Completed"
-        st.caption(f"{week_label(state.latest_week)} · Training {timestamp(state.finished_at)} · Decision: {action}")
-        if pd.notna(state.reason):
-            st.caption(str(state.reason))
-    if not full:
-        st.info("No training rows currently meet the production news coverage rule. "
-                "The historical benchmarks use player and game statistics.")
-    elif pd.isna(state.news_algorithm):
-        st.caption("The active model uses stats only. News comparisons require enough fully covered evaluation weeks.")
-
-    mode = st.radio("View", ["Historical backtest", "Saved pregame forecasts"], horizontal=True)
+    mode = st.radio("View", ["Historical backtest", "Saved pregame forecasts", "News Experiment"], horizontal=True)
+    if mode == "News Experiment":
+        news_experiment_panel()
+        return
     if mode == "Saved pregame forecasts":
         forecast_panel()
-    elif pd.isna(state.run_id):
-        st.info("No successful training run is available yet.")
-    else:
+        return
+
+    status = ml_rows("model_status", unavailable="The active model status could not be loaded.")
+    if status is None:
+        return
+    if status.empty:
+        st.info("No active production model is registered.")
+        return
+    if len(status) != 1:
+        st.error("The warehouse returned multiple active model registrations.")
+        return
+
+    state = status.iloc[0]
+    active_model_summary(state)
+    if pd.notna(state.run_id):
         backtest_panel(state.run_id, state.latest_week)
 
 

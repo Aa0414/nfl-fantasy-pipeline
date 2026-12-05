@@ -1,5 +1,7 @@
 # Phase 2 NFL fantasy predictions
 
+See the [December 5 production validation](phase2-production-validation.md) for rollout evidence and live sign-off checks, and the [Streamlit integration contract](phase2-streamlit-integration.md) for the reviewed dashboard patch, its SQL, and field mappings.
+
 The target is `fantasy_points_ppr` for a QB, RB, WR or TE in a scheduled regular-season game. Training and model comparison use the cutoff one hour before kickoff. Live forecasts are available from seven days before kickoff until the game starts.
 
 ```mermaid
@@ -93,6 +95,8 @@ The Airflow integration test loads all DAGs through Airflow's `DagBag` and calls
 - News is selected only if its MAE improves at least 1% against the selected covered stats model, without an RMSE increase, across the selection weeks and on the holdout. The selected news model handles fully covered predictions and the selected stats model handles other predictions. The candidate must also meet the same MAE/RMSE gate on the latest week against the rolling baseline and the active model, when present and eligible for independent scoring. If a first candidate fails the gate, the rolling baseline initializes the empty deployment. An existing deployment is retained if the candidate fails or if the active model trained on labels unavailable at the holdout cutoff.
 
 ## Deploy to Cloud Run and Astronomer
+
+For a release already deployed, use the read-only [production audit](phase2-production-audit.sql) and [validation checklist](phase2-production-validation.md#read-only-verification-and-next-actions) before any deployment or job execution.
 
 Run these commands from the reviewed upgrade commit. They assume authorization in `ba882-team03-kalshi`, an existing Astro deployment, and configured runtime identities. Build the updated dbt models before running the warehouse bootstrap. Use a dedicated private artifact bucket in `us-central1` or grant IAM scoped to the `mlops/` prefix of the existing bucket. The model artifact contains a joblib-serialized Python pipeline. Limit artifact writes and active deployment updates to the training identity.
 
