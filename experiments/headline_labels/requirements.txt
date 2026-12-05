@@ -1,0 +1,2 @@
+-r ../news_backfill/requirements.txt
+-r ../../news_ai/requirements.txt

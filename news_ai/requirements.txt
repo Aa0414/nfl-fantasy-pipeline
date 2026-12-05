@@ -1,0 +1,3 @@
+google-cloud-bigquery>=3.25,<4
+google-genai>=1.0
+pydantic>=2.10,<3
