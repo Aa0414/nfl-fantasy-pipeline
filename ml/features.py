@@ -19,6 +19,13 @@ STATS = [
     "targets_avg_3", "receptions_avg_3", "rushing_yards_avg_3", "passing_yards_avg_3",
 ]
 NEWS = ["headline_count", "espn_tag_count", "mean_match_confidence"]
+# AI-labelled news (news_ai/): counts of LLM-classified headlines per player, 7 days before cutoff.
+AI_NEWS = [
+    "ai_headline_count", "ai_injury_negative", "ai_injury_severity_max", "ai_return_count",
+    "ai_role_up", "ai_role_down", "ai_net_direction", "ai_noise_share",
+]
+# Extra columns each feature group adds on top of CATEGORICAL + STATS.
+GROUPS = {"stats": [], "news": NEWS, "ai_news": AI_NEWS}
 ALGORITHMS = ("rolling_mean", "ridge", "random_forest", "gradient_boosting")
 
 
@@ -33,7 +40,7 @@ class RollingMean(RegressorMixin, BaseEstimator):
 
 
 def inputs(frame, group):
-    columns = CATEGORICAL + STATS + (NEWS if group == "news" else [])
+    columns = CATEGORICAL + STATS + GROUPS[group]
     result = frame.loc[:, columns].copy()
     for column in result.columns.difference(CATEGORICAL):
         result[column] = pd.to_numeric(result[column], errors="raise").astype(float)
@@ -63,7 +70,7 @@ def model(algorithm, group):
         ("numeric", Pipeline([
             ("impute", SimpleImputer(strategy="median", add_indicator=True, keep_empty_features=True)),
             ("scale", StandardScaler()),
-        ]), STATS + (NEWS if group == "news" else [])),
+        ]), STATS + GROUPS[group]),
         ("categories", Pipeline([
             ("impute", SimpleImputer(strategy="most_frequent", keep_empty_features=True)),
             ("encode", OneHotEncoder(handle_unknown="ignore", sparse_output=False)),

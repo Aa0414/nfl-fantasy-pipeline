@@ -21,6 +21,12 @@ python experiments/news_backfill/backfill.py
 python experiments/news_backfill/experiment.py
 ```
 
+**AI-labelled news (third feature set).** If `ai.headline_labels` covers the backfill
+(`python -m news_ai.job --source backfill`, see `experiments/headline_labels/README.md`),
+`experiment.py` also evaluates stats + AI-labelled news (LLM event type, direction, severity,
+player names) on the same player-games. `--ai off` runs the original two-way comparison;
+`--ai on` forces it with incomplete labels (the AI features then undercount).
+
 Outputs in `news_experiment_results/`: `summary.md`, `news_effect.csv` (MAE change + 95% CI per model),
 `comparison.csv`, 4 PNG charts for slides.
 

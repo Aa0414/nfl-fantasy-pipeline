@@ -8,3 +8,4 @@ requests
 google-cloud-bigquery>=3.25,<4
 db-dtypes
 pyarrow
+pydantic>=2.10,<3

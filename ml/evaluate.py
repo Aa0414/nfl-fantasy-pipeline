@@ -53,7 +53,8 @@ class Evaluation:
     holdout: pd.DataFrame
 
 
-def evaluate(frame):
+def evaluate(frame, news_groups=("news",)):
+    """news_groups: feature groups compared with stats on the news-covered cohort."""
     folds = list(temporal_folds(frame))
     final_week, holdout_train, holdout = folds[-1] if folds else (None, frame, frame)
     if not eligible(holdout_train, holdout):
@@ -63,7 +64,7 @@ def evaluate(frame):
     training_weeks = {}
     selected = {}
     for cohort in ("all", "covered"):
-        groups = ("stats",) if cohort == "all" else ("stats", "news")
+        groups = ("stats",) if cohort == "all" else ("stats", *news_groups)
         cohort_folds = []
         for week, train, test in folds:
             if cohort == "covered":
@@ -82,7 +83,7 @@ def evaluate(frame):
             training_weeks[f"{cohort}:{week}"] = week_ranges(train)
             for group in groups:
                 for algorithm in ALGORITHMS:
-                    if group == "news" and algorithm == "rolling_mean":
+                    if group != "stats" and algorithm == "rolling_mean":
                         continue
                     pipeline = model(algorithm, group).fit(inputs(train, group), train[TARGET])
                     predictions = test[KEYS + ["season", "week", "position", TARGET]].copy()
